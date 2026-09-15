@@ -25,14 +25,25 @@ export interface Utxo {
   isCoinbase: boolean;
 }
 
-async function request<T>(path: string, init?: RequestInit): Promise<T> {
+async function request<T>(path: string, init?: RequestInit & { timeoutMs?: number }): Promise<T> {
+  const { timeoutMs = 15_000, ...rest } = init ?? {};
   const res = await fetch(`${NODE_URL}${path}`, {
-    ...init,
-    headers: { "Content-Type": "application/json", ...init?.headers },
+    ...rest,
+    headers: { "Content-Type": "application/json", ...rest.headers },
     cache: "no-store",
+    signal: rest.signal ?? AbortSignal.timeout(timeoutMs),
   });
-  const body = await res.json();
-  if (!res.ok) throw new Error(body.error ?? `Node request failed (${res.status})`);
+  const text = await res.text();
+  let body: unknown;
+  try {
+    body = text ? JSON.parse(text) : {};
+  } catch {
+    throw new Error(`Node request failed (${res.status})`);
+  }
+  if (!res.ok) {
+    const message = (body as { error?: string }).error;
+    throw new Error(message ?? `Node request failed (${res.status})`);
+  }
   return body as T;
 }
 
@@ -85,6 +96,7 @@ export async function mineBlock(minerAddress: string, maxAttempts?: number): Pro
   const body = await request<{ block: MineResultBlock }>("/mine", {
     method: "POST",
     body: JSON.stringify({ minerAddress, maxAttempts }),
+    timeoutMs: 60_000, // mining can legitimately take longer than a normal request
   });
   return body.block;
 }

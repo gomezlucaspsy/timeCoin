@@ -1,6 +1,6 @@
 "use client";
 
-import { useActionState, useState } from "react";
+import { useActionState, useEffect, useState } from "react";
 import { createListing, type CreateListingState } from "@/lib/listings/actions";
 import { LISTING_CATEGORIES } from "@/lib/listings/categories";
 
@@ -14,12 +14,20 @@ export default function SellForm() {
     initialState,
   );
   const [paymentMode, setPaymentMode] = useState<PaymentMode>("cash");
+  const [imageFiles, setImageFiles] = useState<File[]>([]);
   const [previews, setPreviews] = useState<string[]>([]);
 
+  useEffect(() => {
+    const urls = imageFiles.map((file) => URL.createObjectURL(file));
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- syncs blob URL lifecycle with the DOM, not a props->state mirror
+    setPreviews(urls);
+    return () => {
+      urls.forEach((url) => URL.revokeObjectURL(url));
+    };
+  }, [imageFiles]);
+
   function handleImagesChange(event: React.ChangeEvent<HTMLInputElement>) {
-    const files = Array.from(event.target.files ?? []);
-    previews.forEach((url) => URL.revokeObjectURL(url));
-    setPreviews(files.map((file) => URL.createObjectURL(file)));
+    setImageFiles(Array.from(event.target.files ?? []));
   }
 
   return (

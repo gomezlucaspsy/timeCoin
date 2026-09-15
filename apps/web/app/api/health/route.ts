@@ -6,9 +6,7 @@ export async function GET() {
     await sql`SELECT 1`;
     return Response.json({ status: "ok", db: "connected" });
   } catch (error) {
-    return Response.json(
-      { status: "ok", db: "unreachable", error: (error as Error).message },
-      { status: 200 },
-    );
+    console.error("Health check DB error:", error);
+    return Response.json({ status: "error", db: "unreachable" }, { status: 503 });
   }
 }

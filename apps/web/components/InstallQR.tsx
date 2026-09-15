@@ -15,20 +15,19 @@ type InstallPromptEvent = Event & {
 export default function InstallQR() {
   const [open, setOpen] = useState(false);
   const [qrUrl, setQrUrl] = useState("");
-  const [pageUrl] = useState(() =>
-    typeof window === "undefined" ? "" : window.location.origin,
-  );
+  const [pageUrl, setPageUrl] = useState("");
   const [deferredPrompt, setDeferredPrompt] = useState<InstallPromptEvent | null>(null);
-  const [installed] = useState(() => {
-    if (typeof window === "undefined") return false;
-    return (
-      window.matchMedia("(display-mode: standalone)").matches ||
-      (navigator as Navigator & { standalone?: boolean }).standalone === true
-    );
-  });
+  const [installed, setInstalled] = useState(false);
 
   useEffect(() => {
-    if (typeof window === "undefined") return;
+    // Reading window/navigator must happen post-mount so the first client render
+    // matches the server-rendered (window-less) output instead of mismatching it.
+    // eslint-disable-next-line react-hooks/set-state-in-effect -- one-time post-hydration window/navigator read, not a props->state mirror
+    setPageUrl(window.location.origin);
+    setInstalled(
+      window.matchMedia("(display-mode: standalone)").matches ||
+        (navigator as Navigator & { standalone?: boolean }).standalone === true,
+    );
 
     if ("serviceWorker" in navigator) {
       navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch(() => {});

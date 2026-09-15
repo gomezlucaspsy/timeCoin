@@ -56,8 +56,18 @@ export function loadOrCreateWallet(): WalletKeys {
       const record = JSON.parse(saved) as { seedPhrase?: string; privateKeyHex?: string };
       if (record.seedPhrase) return walletFromSeedPhrase(record.seedPhrase);
       if (record.privateKeyHex) return walletFromPrivateKey(record.privateKeyHex);
+      throw new Error("Registro de wallet sin claves");
     } catch {
-      // fall through to creating a new one if storage is corrupted
+      // Legacy format: the raw private key hex was stored directly (pre-seed-phrase wallets).
+      try {
+        return walletFromPrivateKey(saved);
+      } catch {
+        // Never silently generate a replacement wallet here — that would orphan whatever
+        // funds/keys the user already had. Surface the failure so they can recover manually.
+        throw new Error(
+          "La wallet guardada no se pudo leer. Importá tu frase semilla o clave antes de crear una nueva.",
+        );
+      }
     }
   }
   const wallet = walletFromSeedPhrase(generateSeedPhrase());

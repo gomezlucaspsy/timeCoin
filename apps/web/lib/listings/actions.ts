@@ -47,10 +47,21 @@ function validateFields(
   const priceArs = paymentMode !== "timecoin" ? Number(priceArsRaw) : null;
   const priceHours = paymentMode !== "cash" ? Number(priceHoursRaw) : null;
 
-  if (paymentMode !== "timecoin" && (!priceArs || priceArs <= 0)) {
+  // Keep these within the DB columns' actual range: priceArs is a Postgres int4,
+  // priceHours is numeric(18, 8) (max 10 digits before the decimal point).
+  const MAX_PRICE_ARS = 2_000_000_000;
+  const MAX_PRICE_HOURS = 1_000_000_000;
+
+  if (
+    paymentMode !== "timecoin" &&
+    (priceArs === null || !Number.isInteger(priceArs) || priceArs <= 0 || priceArs > MAX_PRICE_ARS)
+  ) {
     return { error: "Ingresá un precio en pesos válido." };
   }
-  if (paymentMode !== "cash" && (!priceHours || priceHours <= 0)) {
+  if (
+    paymentMode !== "cash" &&
+    (priceHours === null || !Number.isFinite(priceHours) || priceHours <= 0 || priceHours > MAX_PRICE_HOURS)
+  ) {
     return { error: "Ingresá un precio en horas TimeCoin válido." };
   }
 

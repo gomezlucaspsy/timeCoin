@@ -22,9 +22,7 @@ import {
 import { formatUnits } from "@/lib/timecoin/format";
 
 export default function WalletPage() {
-  const [wallet, setWallet] = useState<WalletKeys | null>(() =>
-    typeof window === "undefined" ? null : loadOrCreateWallet(),
-  );
+  const [wallet, setWallet] = useState<WalletKeys | null>(null);
   const [status, setStatus] = useState<NodeStatus | null>(null);
   const [balance, setBalance] = useState<bigint | null>(null);
   const [pending, setPending] = useState<bigint | null>(null);
@@ -68,6 +66,18 @@ export default function WalletPage() {
       );
     }
   }, [wallet]);
+
+  useEffect(() => {
+    // Loading/creating the wallet touches localStorage, so it must happen after mount
+    // (post-hydration) rather than during the initial render, which would otherwise
+    // differ from the server-rendered (window-less) output.
+    try {
+      // eslint-disable-next-line react-hooks/set-state-in-effect -- one-time post-hydration localStorage read, not a props->state mirror
+      setWallet(loadOrCreateWallet());
+    } catch (err) {
+      setNodeError(err instanceof Error ? err.message : "No se pudo cargar la wallet guardada.");
+    }
+  }, []);
 
   useEffect(() => {
     if (!wallet?.address) return;
@@ -431,6 +441,9 @@ function parseAmountToUnits(input: string, unitsPerCoin: bigint): bigint {
   if (!/^\d+(\.\d+)?$/.test(trimmed)) throw new Error("Monto inválido");
   const [whole, frac = ""] = trimmed.split(".");
   const decimals = unitsPerCoin.toString().length - 1;
-  const fracPadded = frac.padEnd(decimals, "0").slice(0, decimals);
+  if (frac.length > decimals) {
+    throw new Error(`Monto inválido: máximo ${decimals} decimales`);
+  }
+  const fracPadded = frac.padEnd(decimals, "0");
   return BigInt(whole) * unitsPerCoin + BigInt(fracPadded || "0");
 }
