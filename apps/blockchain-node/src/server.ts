@@ -38,16 +38,29 @@ function send(res: ServerResponse, status: number, body: unknown): void {
   res.end(json);
 }
 
+const MAX_REQUEST_BODY_BYTES = 1_000_000; // 1 MB — well above any legitimate tx/mine payload
+
+class PayloadTooLargeError extends Error {
+  readonly statusCode = 413;
+}
+
 async function readBody(req: IncomingMessage): Promise<unknown> {
   const chunks: Buffer[] = [];
-  for await (const chunk of req) chunks.push(chunk as Buffer);
+  let total = 0;
+  for await (const chunk of req) {
+    total += (chunk as Buffer).length;
+    if (total > MAX_REQUEST_BODY_BYTES) {
+      throw new PayloadTooLargeError("Request body too large");
+    }
+    chunks.push(chunk as Buffer);
+  }
   if (chunks.length === 0) return {};
   return JSON.parse(Buffer.concat(chunks).toString("utf-8"));
 }
 
 function parseBigInt(value: unknown, field: string): bigint {
   if (typeof value === "string" && /^\d+$/.test(value)) return BigInt(value);
-  if (typeof value === "number" && Number.isInteger(value)) return BigInt(value);
+  if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) return BigInt(value);
   throw new Error(`Invalid amount for ${field}`);
 }
 
@@ -103,7 +116,8 @@ const server = createServer(async (req, res) => {
     }
 
     if (req.method === "GET" && parts[0] === "chain") {
-      const limit = Math.min(Number(url.searchParams.get("limit") ?? 20), 200);
+      const requestedLimit = Number(url.searchParams.get("limit") ?? 20);
+      const limit = Number.isInteger(requestedLimit) ? Math.min(Math.max(requestedLimit, 1), 200) : 20;
       const recent = chain.chain.slice(-limit).reverse();
       send(res, 200, { height: chain.height, blocks: recent });
       return;
@@ -139,7 +153,7 @@ const server = createServer(async (req, res) => {
         return send(res, 400, { error: "Valid minerAddress required" });
       }
       const maxAttempts = Math.min(body.maxAttempts ?? 5_000_000, 20_000_000);
-      const block = chain.mineNextBlock(body.minerAddress, maxAttempts);
+      const block = await chain.mineNextBlockAsync(body.minerAddress, maxAttempts);
       if (!block) {
         return send(res, 408, { error: "No block found within maxAttempts, try again" });
       }
@@ -150,7 +164,8 @@ const server = createServer(async (req, res) => {
 
     send(res, 404, { error: "Not found" });
   } catch (err) {
-    send(res, 500, { error: err instanceof Error ? err.message : "Internal error" });
+    const status = err instanceof PayloadTooLargeError ? err.statusCode : 500;
+    send(res, status, { error: err instanceof Error ? err.message : "Internal error" });
   }
 });
 
@@ -164,12 +179,22 @@ if (AUTOMINE_INTERVAL_MS > 0) {
   if (!automineAddress || !isValidAddress(automineAddress)) {
     console.warn("TIMECOIN_AUTOMINE_MS set but TIMECOIN_AUTOMINE_ADDRESS missing/invalid — automine disabled");
   } else {
+    let mining = false;
     setInterval(() => {
-      const block = chain.mineNextBlock(automineAddress, 2_000_000);
-      if (block) {
-        persist();
-        console.log(`Automined block ${block.header.height} (${chain.mempool.length} pending tx)`);
-      }
+      if (mining) return;
+      mining = true;
+      chain
+        .mineNextBlockAsync(automineAddress, 2_000_000)
+        .then((block) => {
+          if (block) {
+            persist();
+            console.log(`Automined block ${block.header.height} (${chain.mempool.length} pending tx)`);
+          }
+        })
+        .catch((err) => console.error("Automine error:", err))
+        .finally(() => {
+          mining = false;
+        });
     }, AUTOMINE_INTERVAL_MS);
   }
 }

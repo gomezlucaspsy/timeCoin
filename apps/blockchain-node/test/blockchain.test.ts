@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach } from "vitest";
 import { Blockchain, blockReward } from "../src/blockchain.js";
 import { createWallet, buildTransfer } from "../src/wallet.js";
 import { getParams } from "../src/constants.js";
+import { mineBlock } from "../src/block.js";
 
 describe("Blockchain (devnet)", () => {
   let chain: Blockchain;
@@ -115,14 +116,16 @@ describe("Blockchain (devnet)", () => {
   it("rejects a coinbase that pays out more than reward + fees", () => {
     const attacker = createWallet();
     const { template, transactions, target } = chain.prepareBlockTemplate(attacker.address);
-    transactions[0].outputs[0].amount += 1_000_000_000n;
+    const mined = mineBlock(template, transactions, target);
+    expect(mined).not.toBeNull();
 
-    const result = chain.acceptBlock({
-      header: { ...template, nonce: 0 },
-      hash: "0".repeat(64), // will fail earlier checks too, but we want to see the specific path exercised
-      transactions,
-    });
+    // Mutating the amount after mining doesn't change the coinbase tx's already-computed id
+    // (or the block's merkle root/hash), so this reaches the coinbase-overpayment check itself
+    // instead of being rejected earlier for a bad hash.
+    mined!.block.transactions[0].outputs[0].amount += 1_000_000_000n;
+
+    const result = chain.acceptBlock(mined!.block);
     expect(result.accepted).toBe(false);
-    void target;
+    expect(result.reason).toMatch(/Coinbase pays out more than reward/);
   });
 });

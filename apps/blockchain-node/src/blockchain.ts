@@ -1,6 +1,7 @@
 import { getParams, ProtocolParams, Network, getNetwork } from "./constants.js";
 import { targetFromDifficulty, retargetDifficulty, hashMeetsTarget } from "./difficulty.js";
 import { buildBlockTemplate, mineBlock, isBlockHashValid, hashHeader, Block, BlockHeader } from "./block.js";
+import { mineBlockOffThread } from "./mining-worker-client.js";
 import {
   Transaction,
   TxOutput,
@@ -76,11 +77,33 @@ export class Blockchain {
     return this.tip.header.difficulty;
   }
 
+  /**
+   * The anti-stall rule (see allowMinDifficultyOnStall) can make a block's own difficulty
+   * an "exception" value that doesn't reflect the real scheduled difficulty. Walk backward
+   * past any such exception blocks to find the last difficulty that was either a genesis or
+   * an actual retarget checkpoint, so a stalled block never corrupts the next real retarget.
+   */
+  private lastNonExceptionDifficulty(): number {
+    for (let i = this.chain.length - 1; i >= 0; i--) {
+      const block = this.chain[i];
+      if (block.header.height === 0) return block.header.difficulty;
+      if (block.header.height % this.params.difficultyAdjustmentIntervalBlocks === 0) {
+        return block.header.difficulty;
+      }
+      const previous = this.chain[i - 1];
+      if (previous && block.header.difficulty !== previous.header.difficulty) {
+        continue; // exception block: its difficulty diverged outside a real retarget
+      }
+      return block.header.difficulty;
+    }
+    return this.params.initialDifficulty;
+  }
+
   nextDifficulty(candidateTimestamp: number = Date.now()): number {
     const h = this.height + 1;
     const interval = this.params.difficultyAdjustmentIntervalBlocks;
     const scheduled = (() => {
-      if (h % interval !== 0) return this.currentDifficulty();
+      if (h % interval !== 0) return this.lastNonExceptionDifficulty();
       const epochStart = this.chain[this.chain.length - interval];
       const actualSeconds = (this.tip.header.timestamp - epochStart.header.timestamp) / 1000;
       return retargetDifficulty(this.currentDifficulty(), actualSeconds, this.params);
@@ -155,6 +178,9 @@ export class Blockchain {
   }
 
   submitTransaction(tx: Transaction): { accepted: boolean; reason?: string } {
+    if (tx.isCoinbase) {
+      return { accepted: false, reason: "Coinbase transactions cannot be submitted to the mempool" };
+    }
     const alreadySpent = new Set(
       this.mempool.flatMap((t) => t.inputs.map((i) => utxoKey(i.txId, i.outputIndex))),
     );
@@ -177,8 +203,11 @@ export class Blockchain {
     if (tx.isCoinbase) return { valid: true, fee: 0n };
 
     let inputTotal = 0n;
+    const seenInputs = new Set<string>();
     for (const input of tx.inputs) {
       const key = utxoKey(input.txId, input.outputIndex);
+      if (seenInputs.has(key)) return { valid: false, reason: `Duplicate input ${key} within transaction` };
+      seenInputs.add(key);
       const utxo = utxoSet.get(key);
       if (!utxo) return { valid: false, reason: `Unknown or spent UTXO ${key}` };
       if (utxo.isCoinbase && this.height - utxo.blockHeight < this.params.coinbaseMaturityBlocks) {
@@ -234,6 +263,15 @@ export class Blockchain {
     return result.block;
   }
 
+  /** Same as mineNextBlock, but runs the nonce search in a worker thread so it never blocks the caller's event loop. */
+  async mineNextBlockAsync(minerAddress: string, maxAttempts?: number): Promise<Block | null> {
+    const { template, transactions, target } = this.prepareBlockTemplate(minerAddress);
+    const result = await mineBlockOffThread(template, transactions, target, maxAttempts);
+    if (!result) return null;
+    this.acceptBlock(result.block);
+    return result.block;
+  }
+
   /** Validates and appends a block that was mined here or received from elsewhere. */
   acceptBlock(block: Block): { accepted: boolean; reason?: string } {
     const check = this.validateBlock(block, this.tip);
@@ -283,6 +321,9 @@ export class Blockchain {
       tx.outputs.forEach((o, i) => simulatedUtxo.set(utxoKey(tx.id, i), { ...o, blockHeight: block.header.height, isCoinbase: false }));
     }
 
+    if (coinbaseTxs[0].outputs.some((o) => o.amount <= 0n)) {
+      return { valid: false, reason: "Coinbase output amount must be positive" };
+    }
     const expectedReward = blockReward(block.header.height, this.params) + fees;
     const coinbaseOut = coinbaseTxs[0].outputs.reduce((s, o) => s + o.amount, 0n);
     if (coinbaseOut > expectedReward) {
@@ -296,6 +337,8 @@ export class Blockchain {
   static isValidChain(blocks: Block[], network: Network = getNetwork()): boolean {
     if (blocks.length === 0) return false;
     const candidate = new Blockchain(network);
+    const genesis = candidate.createGenesisBlock();
+    if (blocks[0].hash !== genesis.hash || !isBlockHashValid(blocks[0])) return false;
     candidate.chain = [blocks[0]];
     candidate.rebuildUtxoSet();
     for (let i = 1; i < blocks.length; i++) {
@@ -305,9 +348,19 @@ export class Blockchain {
     return true;
   }
 
-  /** Longest valid chain wins, same fork-choice rule as Bitcoin. */
+  /** Total proof-of-work across a chain: each block contributes maxTarget/target hashes worth of work. */
+  private chainWork(blocks: Block[]): bigint {
+    let work = 0n;
+    for (const block of blocks) {
+      const target = targetFromDifficulty(block.header.difficulty, this.params);
+      work += this.params.maxTarget / target;
+    }
+    return work;
+  }
+
+  /** Greatest cumulative proof-of-work wins, same fork-choice rule as Bitcoin (not merely the longest chain). */
   replaceChainIfBetter(candidate: Block[]): { replaced: boolean; reason?: string } {
-    if (candidate.length <= this.chain.length) {
+    if (this.chainWork(candidate) <= this.chainWork(this.chain)) {
       return { replaced: false, reason: "Candidate chain is not longer" };
     }
     if (!Blockchain.isValidChain(candidate, this.network)) {

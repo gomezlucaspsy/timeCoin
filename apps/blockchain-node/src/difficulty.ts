@@ -6,6 +6,7 @@ export function targetFromDifficulty(difficulty: number, params: ProtocolParams)
   const denom = BigInt(Math.round(difficulty * 1_000_000));
   if (denom <= 0n) throw new Error("difficulty too small");
   const target = (params.maxTarget * 1_000_000n) / denom;
+  if (target > params.maxTarget) return params.maxTarget;
   return target > 0n ? target : 1n;
 }
 

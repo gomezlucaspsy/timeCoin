@@ -1,5 +1,5 @@
-import { readFileSync, writeFileSync, existsSync, mkdirSync } from "node:fs";
-import { dirname } from "node:path";
+import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync } from "node:fs";
+import { dirname, join } from "node:path";
 import type { Block } from "./block.js";
 
 // bigint amounts are serialized as `${n}n` strings so JSON round-trips exactly.
@@ -22,7 +22,11 @@ export interface ChainSnapshot {
 export function saveSnapshot(path: string, snapshot: ChainSnapshot): void {
   const dir = dirname(path);
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
-  writeFileSync(path, JSON.stringify(snapshot, replacer, 2), "utf-8");
+  // Write to a temp file and rename over the target so a crash or power loss mid-write
+  // never leaves a truncated/corrupt snapshot on disk.
+  const tmpPath = join(dir, `.${Date.now()}-${process.pid}.tmp`);
+  writeFileSync(tmpPath, JSON.stringify(snapshot, replacer, 2), "utf-8");
+  renameSync(tmpPath, path);
 }
 
 export function loadSnapshot(path: string): ChainSnapshot | null {

@@ -56,6 +56,9 @@ export interface MineResult {
   elapsedMs: number;
 }
 
+/** A finite ceiling so an unbounded/omitted maxAttempts can never hang a mining loop forever. */
+const DEFAULT_MAX_ATTEMPTS = 50_000_000;
+
 /**
  * Brute-force nonce search: the actual "mining" — hash the header repeatedly until
  * the hash is numerically <= the difficulty target. Same loop Bitcoin miners run.
@@ -67,7 +70,7 @@ export function mineBlock(
   options: { maxAttempts?: number; startNonce?: number } = {},
 ): MineResult | null {
   const start = Date.now();
-  const maxAttempts = options.maxAttempts ?? Number.MAX_SAFE_INTEGER;
+  const maxAttempts = options.maxAttempts ?? DEFAULT_MAX_ATTEMPTS;
   let nonce = options.startNonce ?? 0;
   let attempts = 0;
 
