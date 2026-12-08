@@ -6,6 +6,8 @@ primary_region = "gru"
 [env]
   PORT = "8080"
   TIMECOIN_DATA_PATH = "/data/chain.json"
+  # Fly's proxy sets this to the real client IP; used for per-IP rate limiting.
+  TIMECOIN_CLIENT_IP_HEADER = "fly-client-ip"
 
 [[mounts]]
   source = "timecoin_data"

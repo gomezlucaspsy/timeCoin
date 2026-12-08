@@ -12,6 +12,7 @@ export interface WalletKeys {
 }
 
 const STORAGE_KEY = "timecoin:wallet:v1";
+const MAX_INPUTS_PER_TX = 500;
 
 function keysFromPrivateKey(privateKey: Uint8Array, seedPhrase?: string): WalletKeys {
   const publicKey = publicKeyFromPrivate(privateKey);
@@ -110,6 +111,12 @@ export function buildTransfer(
 
   if (total < amount) {
     throw new Error(`Saldo insuficiente: tenés ${total}, necesitás ${amount}`);
+  }
+  // Mirrors MEMPOOL_POLICY.maxInputsPerTx in apps/blockchain-node/src/blockchain.ts.
+  if (chosen.length > MAX_INPUTS_PER_TX) {
+    throw new Error(
+      `Este envío necesita juntar ${chosen.length} monedas y el máximo por transacción es ${MAX_INPUTS_PER_TX}. Enviá un monto menor o hacelo en varias partes.`,
+    );
   }
 
   const outputs: TxOutput[] = [{ address: toAddress, amount }];

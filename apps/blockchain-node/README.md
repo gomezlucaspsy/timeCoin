@@ -26,6 +26,8 @@ The chain persists to `data/chain.json` (gitignored) and reloads on restart.
 - `PORT` — HTTP port (default `3001`).
 - `TIMECOIN_DATA_PATH` — override the snapshot file path.
 - `TIMECOIN_AUTOMINE_MS` + `TIMECOIN_AUTOMINE_ADDRESS` — if set, the node mines to that address on an interval instead of waiting for `/mine` calls (handy for keeping a devnet chain moving while you test the wallet UI).
+- `TIMECOIN_RATE_LIMIT_TX` / `TIMECOIN_RATE_LIMIT_MINE` — per-IP requests per minute for `POST /tx` (default 30) and `POST /mine` (default 6). `0` disables.
+- `TIMECOIN_CLIENT_IP_HEADER` — header carrying the real client IP from a trusted proxy (`fly-client-ip` on Fly). Leave unset when clients reach the node directly, or they could spoof it.
 
 ## HTTP API
 
@@ -34,11 +36,11 @@ The chain persists to `data/chain.json` (gitignored) and reloads on restart.
 - `GET /utxos/:address` — spendable UTXOs (coinbase outputs excluded until they mature).
 - `GET /chain?limit=20` — most recent blocks.
 - `GET /mempool`
-- `POST /tx` — submit a signed transaction (built and signed client-side; the node never sees private keys).
-- `POST /mine` — `{ minerAddress, maxAttempts? }`, runs the PoW loop synchronously and returns the mined block, or `408` if `maxAttempts` runs out first.
+- `POST /tx` — submit a signed transaction (built and signed client-side; the node never sees private keys). `400` if invalid (including a txid that doesn't match the tx contents), `429` if rate limited.
+- `POST /mine` — `{ minerAddress, maxAttempts? }`, runs the PoW search in a worker thread and returns the mined block; `408` if `maxAttempts` runs out first, `409` if another block is already being mined, `429` if rate limited.
 
 ## What's deliberately out of scope for now
 
 - P2P networking / multiple nodes gossiping blocks to each other (`Blockchain.replaceChainIfBetter` implements the longest-valid-chain fork-choice rule so this can be added later without changing the core).
 - A fee market (transactions are zero-fee on devnet).
-- Any production deployment story for the node process itself.
+- High availability: it runs as a single Fly.io machine (`fly.toml`) with the chain on a volume; see `docs/security-and-resilience-roadmap.md` for backups, standby and P2P.
