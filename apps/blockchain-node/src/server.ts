@@ -4,12 +4,35 @@ import { Blockchain, blockReward } from "./blockchain.js";
 import { saveSnapshot, loadSnapshot } from "./persistence.js";
 import { getNetwork, getParams } from "./constants.js";
 import { isValidAddress } from "./crypto.js";
+import { RateLimiter } from "./rate-limit.js";
 import type { Transaction } from "./transaction.js";
 
 const PORT = Number(process.env.PORT ?? 3001);
 const SNAPSHOT_PATH =
   process.env.TIMECOIN_DATA_PATH ?? fileURLToPath(new URL("../data/chain.json", import.meta.url));
 const AUTOMINE_INTERVAL_MS = Number(process.env.TIMECOIN_AUTOMINE_MS ?? 0); // 0 = disabled
+// Header holding the real client IP, set by a trusted reverse proxy (Fly sets "fly-client-ip").
+// Leave unset when the node is reached directly, or anyone could spoof it to dodge rate limits.
+const CLIENT_IP_HEADER = process.env.TIMECOIN_CLIENT_IP_HEADER?.toLowerCase();
+// Per-IP limits (requests per minute, also the burst size). 0 disables a limit.
+const txLimiter = new RateLimiter(Number(process.env.TIMECOIN_RATE_LIMIT_TX ?? 30), Number(process.env.TIMECOIN_RATE_LIMIT_TX ?? 30));
+const mineLimiter = new RateLimiter(Number(process.env.TIMECOIN_RATE_LIMIT_MINE ?? 6), Number(process.env.TIMECOIN_RATE_LIMIT_MINE ?? 6));
+setInterval(() => {
+  txLimiter.sweep();
+  mineLimiter.sweep();
+}, 60_000).unref();
+
+/** Only one PoW search at a time: concurrent searches on the same tip waste CPU and all but one go stale. */
+let miningInFlight = false;
+
+function clientKey(req: IncomingMessage): string {
+  if (CLIENT_IP_HEADER) {
+    const value = req.headers[CLIENT_IP_HEADER];
+    const ip = (Array.isArray(value) ? value[0] : value)?.split(",")[0]?.trim();
+    if (ip) return ip;
+  }
+  return req.socket.remoteAddress ?? "unknown";
+}
 
 const network = getNetwork();
 const params = getParams(network);
@@ -129,20 +152,32 @@ const server = createServer(async (req, res) => {
     }
 
     if (req.method === "POST" && parts[0] === "tx") {
+      if (!txLimiter.take(clientKey(req))) return send(res, 429, { error: "Too many requests, slow down" });
       const body = (await readBody(req)) as Partial<Transaction>;
-      if (!body.inputs || !body.outputs || !body.id) {
+      if (
+        typeof body.id !== "string" ||
+        !Array.isArray(body.inputs) ||
+        !Array.isArray(body.outputs) ||
+        (body.timestamp !== undefined && !Number.isSafeInteger(body.timestamp))
+      ) {
         return send(res, 400, { error: "Malformed transaction" });
       }
       const tx: Transaction = {
         id: body.id,
-        inputs: body.inputs.map((i) => ({ ...i })),
-        outputs: body.outputs.map((o) => ({ address: o.address, amount: parseBigInt(o.amount, "amount") })),
+        inputs: body.inputs.map((i) => ({
+          txId: String(i.txId),
+          outputIndex: Number(i.outputIndex),
+          publicKey: String(i.publicKey),
+          signature: String(i.signature),
+        })),
+        outputs: body.outputs.map((o) => ({ address: String(o.address), amount: parseBigInt(o.amount, "amount") })),
         isCoinbase: false,
         timestamp: body.timestamp ?? Date.now(),
       };
       const result = chain.submitTransaction(tx);
       if (!result.accepted) return send(res, 400, { error: result.reason });
-      persist();
+      // No persist() here: the snapshot only stores confirmed blocks, not the mempool,
+      // so rewriting the whole chain file on every tx was pure disk I/O.
       send(res, 202, { accepted: true, txId: tx.id });
       return;
     }
@@ -152,8 +187,17 @@ const server = createServer(async (req, res) => {
       if (!body.minerAddress || !isValidAddress(body.minerAddress)) {
         return send(res, 400, { error: "Valid minerAddress required" });
       }
-      const maxAttempts = Math.min(body.maxAttempts ?? 5_000_000, 20_000_000);
-      const block = await chain.mineNextBlockAsync(body.minerAddress, maxAttempts);
+      if (!mineLimiter.take(clientKey(req))) return send(res, 429, { error: "Too many requests, slow down" });
+      if (miningInFlight) return send(res, 409, { error: "Another block is being mined, try again in a moment" });
+      const requested = Number(body.maxAttempts ?? 5_000_000);
+      const maxAttempts = Number.isSafeInteger(requested) && requested > 0 ? Math.min(requested, 20_000_000) : 5_000_000;
+      miningInFlight = true;
+      let block;
+      try {
+        block = await chain.mineNextBlockAsync(body.minerAddress, maxAttempts);
+      } finally {
+        miningInFlight = false;
+      }
       if (!block) {
         return send(res, 408, { error: "No block found within maxAttempts, try again" });
       }
@@ -179,10 +223,9 @@ if (AUTOMINE_INTERVAL_MS > 0) {
   if (!automineAddress || !isValidAddress(automineAddress)) {
     console.warn("TIMECOIN_AUTOMINE_MS set but TIMECOIN_AUTOMINE_ADDRESS missing/invalid — automine disabled");
   } else {
-    let mining = false;
     setInterval(() => {
-      if (mining) return;
-      mining = true;
+      if (miningInFlight) return;
+      miningInFlight = true;
       chain
         .mineNextBlockAsync(automineAddress, 2_000_000)
         .then((block) => {
@@ -193,7 +236,7 @@ if (AUTOMINE_INTERVAL_MS > 0) {
         })
         .catch((err) => console.error("Automine error:", err))
         .finally(() => {
-          mining = false;
+          miningInFlight = false;
         });
     }, AUTOMINE_INTERVAL_MS);
   }

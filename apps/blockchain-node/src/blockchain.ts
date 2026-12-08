@@ -6,6 +6,7 @@ import {
   Transaction,
   TxOutput,
   buildCoinbaseTx,
+  computeTxId,
   verifyTransactionSignatures,
 } from "./transaction.js";
 import { merkleRoot } from "./merkle.js";
@@ -24,6 +25,48 @@ function utxoKey(txId: string, outputIndex: number): string {
   return `${txId}:${outputIndex}`;
 }
 
+/**
+ * Mempool policy limits — not consensus rules. They only bound how much work a single
+ * unauthenticated POST /tx can cost the node; blocks are never rejected for exceeding them.
+ */
+export const MEMPOOL_POLICY = {
+  maxTransactions: 5_000,
+  maxInputsPerTx: 500,
+  maxOutputsPerTx: 500,
+} as const;
+
+interface UtxoLookup {
+  get(key: string): UtxoEntry | undefined;
+}
+
+/**
+ * Copy-on-write view over the live UTXO set: records what a candidate block spends and
+ * creates without cloning the whole set, so validating a block costs O(block), not O(UTXO set).
+ */
+class UtxoOverlay implements UtxoLookup {
+  private readonly added = new Map<string, UtxoEntry>();
+  private readonly spent = new Set<string>();
+  constructor(private readonly base: UtxoLookup) {}
+
+  get(key: string): UtxoEntry | undefined {
+    if (this.spent.has(key)) return undefined;
+    return this.added.get(key) ?? this.base.get(key);
+  }
+
+  apply(tx: Transaction, blockHeight: number): void {
+    for (const input of tx.inputs) {
+      const key = utxoKey(input.txId, input.outputIndex);
+      if (!this.added.delete(key)) this.spent.add(key);
+    }
+    tx.outputs.forEach((o, i) => this.added.set(utxoKey(tx.id, i), { ...o, blockHeight, isCoinbase: false }));
+  }
+}
+
+/** A tx's id must be the hash of its own contents, or the UTXO set can be corrupted by an id collision. */
+function hasValidTxId(tx: Transaction): boolean {
+  return typeof tx.id === "string" && tx.id === computeTxId(tx.inputs, tx.outputs, tx.timestamp);
+}
+
 /** Reward halves every halvingIntervalBlocks, floors at 0 — identical shape to Bitcoin's issuance curve. */
 export function blockReward(height: number, params: ProtocolParams): bigint {
   const halvings = Math.floor(height / params.halvingIntervalBlocks);
@@ -38,6 +81,12 @@ export class Blockchain {
   chain: Block[] = [];
   utxoSet: Map<string, UtxoEntry> = new Map();
   mempool: Transaction[] = [];
+  /** address -> utxo keys, so balance/UTXO lookups don't scan the whole UTXO set. */
+  private utxosByAddress: Map<string, Set<string>> = new Map();
+  /** utxo keys already spent by a mempool tx, for O(1) double-spend checks. */
+  private mempoolSpent: Set<string> = new Set();
+  /** Running total of coinbase outputs, so /status doesn't walk the whole chain. */
+  private supply = 0n;
 
   constructor(network: Network = getNetwork()) {
     this.network = network;
@@ -120,19 +169,52 @@ export class Blockchain {
 
   private rebuildUtxoSet(): void {
     this.utxoSet.clear();
+    this.utxosByAddress.clear();
+    this.supply = 0n;
     for (const block of this.chain) {
       this.applyBlockToUtxoSet(block);
     }
   }
 
+  private addUtxo(key: string, entry: UtxoEntry): void {
+    this.utxoSet.set(key, entry);
+    let keys = this.utxosByAddress.get(entry.address);
+    if (!keys) {
+      keys = new Set();
+      this.utxosByAddress.set(entry.address, keys);
+    }
+    keys.add(key);
+  }
+
+  private removeUtxo(key: string): void {
+    const entry = this.utxoSet.get(key);
+    if (!entry) return;
+    this.utxoSet.delete(key);
+    const keys = this.utxosByAddress.get(entry.address);
+    if (keys) {
+      keys.delete(key);
+      if (keys.size === 0) this.utxosByAddress.delete(entry.address);
+    }
+  }
+
+  private *utxosOf(address: string): Generator<[string, UtxoEntry]> {
+    const keys = this.utxosByAddress.get(address);
+    if (!keys) return;
+    for (const key of keys) {
+      const entry = this.utxoSet.get(key);
+      if (entry) yield [key, entry];
+    }
+  }
+
   private applyBlockToUtxoSet(block: Block): void {
     for (const tx of block.transactions) {
-      for (const input of tx.inputs) {
-        if (tx.isCoinbase) continue;
-        this.utxoSet.delete(utxoKey(input.txId, input.outputIndex));
+      if (tx.isCoinbase) {
+        this.supply += tx.outputs.reduce((s, o) => s + o.amount, 0n);
+      } else {
+        for (const input of tx.inputs) this.removeUtxo(utxoKey(input.txId, input.outputIndex));
       }
       tx.outputs.forEach((output, index) => {
-        this.utxoSet.set(utxoKey(tx.id, index), {
+        this.addUtxo(utxoKey(tx.id, index), {
           ...output,
           blockHeight: block.header.height,
           isCoinbase: tx.isCoinbase,
@@ -141,10 +223,14 @@ export class Blockchain {
     }
   }
 
+  private resetMempool(transactions: Transaction[] = []): void {
+    this.mempool = transactions;
+    this.mempoolSpent = new Set(transactions.flatMap((t) => t.inputs.map((i) => utxoKey(i.txId, i.outputIndex))));
+  }
+
   getBalance(address: string): bigint {
     let total = 0n;
-    for (const utxo of this.utxoSet.values()) {
-      if (utxo.address !== address) continue;
+    for (const [, utxo] of this.utxosOf(address)) {
       if (utxo.isCoinbase && this.height - utxo.blockHeight < this.params.coinbaseMaturityBlocks) continue;
       total += utxo.amount;
     }
@@ -155,8 +241,8 @@ export class Blockchain {
   getPendingBalance(address: string): { amount: bigint; maturesInBlocks: number | null } {
     let amount = 0n;
     let maturesInBlocks: number | null = null;
-    for (const utxo of this.utxoSet.values()) {
-      if (utxo.address !== address || !utxo.isCoinbase) continue;
+    for (const [, utxo] of this.utxosOf(address)) {
+      if (!utxo.isCoinbase) continue;
       const confirmations = this.height - utxo.blockHeight;
       if (confirmations >= this.params.coinbaseMaturityBlocks) continue;
       amount += utxo.amount;
@@ -168,8 +254,7 @@ export class Blockchain {
 
   getSpendableUtxos(address: string): Array<UtxoEntry & UtxoKey> {
     const result: Array<UtxoEntry & UtxoKey> = [];
-    for (const [key, utxo] of this.utxoSet.entries()) {
-      if (utxo.address !== address) continue;
+    for (const [key, utxo] of this.utxosOf(address)) {
       if (utxo.isCoinbase && this.height - utxo.blockHeight < this.params.coinbaseMaturityBlocks) continue;
       const [txId, outputIndex] = key.split(":");
       result.push({ ...utxo, txId, outputIndex: Number(outputIndex) });
@@ -181,11 +266,17 @@ export class Blockchain {
     if (tx.isCoinbase) {
       return { accepted: false, reason: "Coinbase transactions cannot be submitted to the mempool" };
     }
-    const alreadySpent = new Set(
-      this.mempool.flatMap((t) => t.inputs.map((i) => utxoKey(i.txId, i.outputIndex))),
-    );
+    if (this.mempool.length >= MEMPOOL_POLICY.maxTransactions) {
+      return { accepted: false, reason: "Mempool full, try again after the next block" };
+    }
+    if (tx.inputs.length > MEMPOOL_POLICY.maxInputsPerTx || tx.outputs.length > MEMPOOL_POLICY.maxOutputsPerTx) {
+      return { accepted: false, reason: "Transaction has too many inputs or outputs" };
+    }
+    if (this.mempool.some((t) => t.id === tx.id)) {
+      return { accepted: false, reason: "Transaction already in mempool" };
+    }
     for (const input of tx.inputs) {
-      if (alreadySpent.has(utxoKey(input.txId, input.outputIndex))) {
+      if (this.mempoolSpent.has(utxoKey(input.txId, input.outputIndex))) {
         return { accepted: false, reason: "UTXO already spent by a pending mempool transaction" };
       }
     }
@@ -193,14 +284,19 @@ export class Blockchain {
     const check = this.validateTransaction(tx, this.utxoSet);
     if (!check.valid) return { accepted: false, reason: check.reason };
     this.mempool.push(tx);
+    for (const input of tx.inputs) this.mempoolSpent.add(utxoKey(input.txId, input.outputIndex));
     return { accepted: true };
   }
 
   private validateTransaction(
     tx: Transaction,
-    utxoSet: Map<string, UtxoEntry>,
+    utxoSet: UtxoLookup,
   ): { valid: boolean; reason?: string; fee?: bigint } {
     if (tx.isCoinbase) return { valid: true, fee: 0n };
+    if (tx.inputs.length === 0 || tx.outputs.length === 0) {
+      return { valid: false, reason: "Transaction needs at least one input and one output" };
+    }
+    if (!hasValidTxId(tx)) return { valid: false, reason: "Transaction id does not match its contents" };
 
     let inputTotal = 0n;
     const seenInputs = new Set<string>();
@@ -235,16 +331,13 @@ export class Blockchain {
 
     let fees = 0n;
     const included: Transaction[] = [];
-    const simulatedUtxo = new Map(this.utxoSet);
+    const simulatedUtxo = new UtxoOverlay(this.utxoSet);
     for (const tx of this.mempool) {
       const check = this.validateTransaction(tx, simulatedUtxo);
       if (check.valid) {
         included.push(tx);
         fees += check.fee ?? 0n;
-        for (const input of tx.inputs) simulatedUtxo.delete(utxoKey(input.txId, input.outputIndex));
-        tx.outputs.forEach((o, i) =>
-          simulatedUtxo.set(utxoKey(tx.id, i), { ...o, blockHeight: this.height + 1, isCoinbase: false }),
-        );
+        simulatedUtxo.apply(tx, height);
       }
     }
 
@@ -259,8 +352,7 @@ export class Blockchain {
     const { template, transactions, target } = this.prepareBlockTemplate(minerAddress);
     const result = mineBlock(template, transactions, target, { maxAttempts });
     if (!result) return null;
-    this.acceptBlock(result.block);
-    return result.block;
+    return this.acceptBlock(result.block).accepted ? result.block : null;
   }
 
   /** Same as mineNextBlock, but runs the nonce search in a worker thread so it never blocks the caller's event loop. */
@@ -268,8 +360,9 @@ export class Blockchain {
     const { template, transactions, target } = this.prepareBlockTemplate(minerAddress);
     const result = await mineBlockOffThread(template, transactions, target, maxAttempts);
     if (!result) return null;
-    this.acceptBlock(result.block);
-    return result.block;
+    // The tip may have moved while the worker was searching (another block was accepted);
+    // a stale block is rejected here, so never report it to the caller as mined.
+    return this.acceptBlock(result.block).accepted ? result.block : null;
   }
 
   /** Validates and appends a block that was mined here or received from elsewhere. */
@@ -280,7 +373,12 @@ export class Blockchain {
     this.chain.push(block);
     this.applyBlockToUtxoSet(block);
     const includedIds = new Set(block.transactions.map((t) => t.id));
-    this.mempool = this.mempool.filter((t) => !includedIds.has(t.id));
+    // Drop included txs, plus any whose inputs this block spent some other way (conflicts).
+    this.resetMempool(
+      this.mempool.filter(
+        (t) => !includedIds.has(t.id) && t.inputs.every((i) => this.utxoSet.has(utxoKey(i.txId, i.outputIndex))),
+      ),
+    );
     return { accepted: true };
   }
 
@@ -308,24 +406,34 @@ export class Blockchain {
     }
 
     const coinbaseTxs = block.transactions.filter((t) => t.isCoinbase);
-    if (coinbaseTxs.length !== 1) return { valid: false, reason: "Block must have exactly one coinbase tx" };
+    if (coinbaseTxs.length !== 1 || block.transactions[0] !== coinbaseTxs[0]) {
+      return { valid: false, reason: "Block must have exactly one coinbase tx, first" };
+    }
+    const coinbase = coinbaseTxs[0];
+    if (
+      coinbase.inputs.length !== 1 ||
+      coinbase.inputs[0].txId !== "0".repeat(64) ||
+      coinbase.inputs[0].outputIndex !== block.header.height
+    ) {
+      return { valid: false, reason: "Malformed coinbase input" };
+    }
+    if (!hasValidTxId(coinbase)) return { valid: false, reason: "Coinbase id does not match its contents" };
 
-    let simulatedUtxo = new Map(this.utxoSet);
+    const simulatedUtxo = new UtxoOverlay(this.utxoSet);
     let fees = 0n;
     for (const tx of block.transactions) {
       if (tx.isCoinbase) continue;
       const result = this.validateTransaction(tx, simulatedUtxo);
       if (!result.valid) return { valid: false, reason: `tx ${tx.id}: ${result.reason}` };
       fees += result.fee ?? 0n;
-      for (const input of tx.inputs) simulatedUtxo.delete(utxoKey(input.txId, input.outputIndex));
-      tx.outputs.forEach((o, i) => simulatedUtxo.set(utxoKey(tx.id, i), { ...o, blockHeight: block.header.height, isCoinbase: false }));
+      simulatedUtxo.apply(tx, block.header.height);
     }
 
-    if (coinbaseTxs[0].outputs.some((o) => o.amount <= 0n)) {
+    if (coinbase.outputs.some((o) => o.amount <= 0n)) {
       return { valid: false, reason: "Coinbase output amount must be positive" };
     }
     const expectedReward = blockReward(block.header.height, this.params) + fees;
-    const coinbaseOut = coinbaseTxs[0].outputs.reduce((s, o) => s + o.amount, 0n);
+    const coinbaseOut = coinbase.outputs.reduce((s, o) => s + o.amount, 0n);
     if (coinbaseOut > expectedReward) {
       return { valid: false, reason: "Coinbase pays out more than reward + fees" };
     }
@@ -368,7 +476,7 @@ export class Blockchain {
     }
     this.chain = candidate;
     this.rebuildUtxoSet();
-    this.mempool = [];
+    this.resetMempool();
     return { replaced: true };
   }
 
@@ -377,15 +485,10 @@ export class Blockchain {
     if (blocks.length === 0) return;
     this.chain = blocks;
     this.rebuildUtxoSet();
-    this.mempool = [];
+    this.resetMempool();
   }
 
   circulatingSupply(): bigint {
-    let total = 0n;
-    for (const block of this.chain) {
-      const coinbase = block.transactions.find((t) => t.isCoinbase);
-      if (coinbase) total += coinbase.outputs.reduce((s, o) => s + o.amount, 0n);
-    }
-    return total;
+    return this.supply;
   }
 }

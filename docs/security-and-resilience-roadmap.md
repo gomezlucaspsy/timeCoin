@@ -9,18 +9,18 @@ pero endurecido) o de Bitcoin (red descentralizada), ordenado por esfuerzo.
 
 ## P0 — rápido, esta semana
 
-- [ ] **Escritura atómica del snapshot.** `persistence.ts` hace `writeFileSync` directo
+- [x] **Escritura atómica del snapshot.** _(hecho: `saveSnapshot` escribe a un temporal y hace `rename`)._ `persistence.ts` hace `writeFileSync` directo
   sobre `chain.json` en cada tx/bloque aceptado. Un crash a mitad de escritura corrompe
   la única copia de la cadena. Cambiar a escribir en un archivo temporal + `rename`.
-- [ ] **Rate limiting en `/tx` y `/mine`.** Ningún endpoint en `server.ts` limita por IP.
+- [x] **Rate limiting en `/tx` y `/mine`.** _(hecho: token bucket por IP en `src/rate-limit.ts`, en memoria y sin logs; `TIMECOIN_RATE_LIMIT_TX` / `_MINE`; en Fly la IP sale de `fly-client-ip`)._ Ningún endpoint en `server.ts` limita por IP.
   `/mine` corre el loop de PoW de forma síncrona (hasta 20M intentos) bloqueando el
   event loop — es un DoS trivial. Agregar un límite simple por IP (token bucket).
-- [ ] **Aislar la minería del event loop.** El rate limiting solo reduce la frecuencia
+- [x] **Aislar la minería del event loop.** _(hecho: worker thread en `mine-worker.ts`, más una sola minería a la vez — un `/mine` concurrente devuelve 409 — y un bloque que quedó viejo ya no se reporta como minado)._ El rate limiting solo reduce la frecuencia
   de requests, no limita la duración de uno ya aceptado: `chain.mineNextBlock(...)`
   corre síncrono y puede tardar hasta 20M iteraciones bloqueando todo lo demás. Mover
   la minería a un worker thread o proceso separado, con timeout y cancelación —
   el rate limiting queda como control adicional, no como solución del DoS.
-- [ ] **Tope al mempool.** No hay límite visible de tamaño en `chain.mempool`; alguien
+- [x] **Tope al mempool.** _(hecho: `MEMPOOL_POLICY` en `blockchain.ts` — 5.000 tx, 500 inputs y 500 outputs por tx; es política, no consenso)._ No hay límite visible de tamaño en `chain.mempool`; alguien
   puede floodear transacciones sin fee. Cap por cantidad y por tamaño de tx.
 - [ ] **Backup automático fuera de Fly.** Hoy no existe ningún backup del `chain.json`.
   Job periódico (cron en el propio proceso, o GitHub Action) que suba el snapshot a
@@ -29,9 +29,16 @@ pero endurecido) o de Bitcoin (red descentralizada), ordenado por esfuerzo.
 - [ ] **Healthcheck + alerta.** Endpoint de salud ya existe (`/status`); falta algo
   externo mirándolo (UptimeRobot / Better Stack, tier gratis) que avise si el nodo cae.
 
+- [x] **Verificar que el id de cada transacción corresponda a su contenido.** _(hecho:
+  antes el nodo aceptaba el `id` que mandaba el cliente. Una tx con el `id` de otra tx
+  pisaba los UTXO de la víctima al minarse y borraba sus monedas; también se podía
+  redirigir la recompensa de un bloque ajeno editando la coinbase. Ahora se valida el
+  txid de toda tx y de la coinbase, y que la coinbase sea la primera tx con `outputIndex`
+  igual a la altura. Tests en `test/blockchain.test.ts`)._
+
 ## P1 — 1-2 semanas
 
-- [ ] **CI/CD real.** No hay `.github/workflows`; el deploy a Fly es manual
+- [ ] **CI/CD real.** _(parcial: `.github/workflows/ci.yml` corre typecheck + tests del nodo y typecheck + lint de web en cada PR; falta el deploy automático a Fly y el `next build` en CI, que necesita las claves de Clerk como secrets)._ No hay `.github/workflows`; el deploy a Fly es manual
   (`flyctl deploy` desde la laptop de quien lo tenga configurado). Bus factor de una
   sola persona y cero historial reproducible. Agregar un workflow que deployee a Fly
   al mergear a `main`, después de que pasen los checks de este documento (ver

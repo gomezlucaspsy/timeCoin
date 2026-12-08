@@ -2,7 +2,9 @@ import { describe, it, expect, beforeEach } from "vitest";
 import { Blockchain, blockReward } from "../src/blockchain.js";
 import { createWallet, buildTransfer } from "../src/wallet.js";
 import { getParams } from "../src/constants.js";
-import { mineBlock } from "../src/block.js";
+import { mineBlock, buildBlockTemplate } from "../src/block.js";
+import { buildCoinbaseTx, type Transaction } from "../src/transaction.js";
+import { targetFromDifficulty } from "../src/difficulty.js";
 
 describe("Blockchain (devnet)", () => {
   let chain: Blockchain;
@@ -115,17 +117,105 @@ describe("Blockchain (devnet)", () => {
 
   it("rejects a coinbase that pays out more than reward + fees", () => {
     const attacker = createWallet();
-    const { template, transactions, target } = chain.prepareBlockTemplate(attacker.address);
-    const mined = mineBlock(template, transactions, target);
-    expect(mined).not.toBeNull();
+    const { template, transactions } = chain.prepareBlockTemplate(attacker.address);
+    const honest = transactions[0];
+    // A well-formed coinbase (correct id, merkle root and PoW) that simply claims too much.
+    const greedy = buildCoinbaseTx(
+      attacker.address,
+      honest.outputs[0].amount + 1_000_000_000n,
+      honest.timestamp,
+      template.height,
+    );
+    const block = mineFor(chain, [greedy]);
 
-    // Mutating the amount after mining doesn't change the coinbase tx's already-computed id
-    // (or the block's merkle root/hash), so this reaches the coinbase-overpayment check itself
-    // instead of being rejected earlier for a bad hash.
-    mined!.block.transactions[0].outputs[0].amount += 1_000_000_000n;
-
-    const result = chain.acceptBlock(mined!.block);
+    const result = chain.acceptBlock(block);
     expect(result.accepted).toBe(false);
     expect(result.reason).toMatch(/Coinbase pays out more than reward/);
   });
+
+  it("rejects a block whose coinbase was edited after mining (id no longer matches contents)", () => {
+    const attacker = createWallet();
+    const { template, transactions, target } = chain.prepareBlockTemplate(createWallet().address);
+    const mined = mineBlock(template, transactions, target)!;
+    mined.block.transactions[0].outputs[0].address = attacker.address; // redirect the reward
+
+    const result = chain.acceptBlock(mined.block);
+    expect(result.accepted).toBe(false);
+    expect(result.reason).toMatch(/Coinbase id does not match/);
+  });
+
+  it("rejects a transaction whose id was forged to collide with someone else's UTXO", () => {
+    const params = getParams("devnet");
+    const alice = createWallet();
+    const mallory = createWallet();
+    chain.mineNextBlock(alice.address, 5_000_000);
+    chain.mineNextBlock(mallory.address, 5_000_000);
+    for (let i = 0; i < params.coinbaseMaturityBlocks; i++) chain.mineNextBlock(createWallet().address, 5_000_000);
+
+    const aliceUtxo = chain.getSpendableUtxos(alice.address)[0];
+    const { transaction } = buildTransfer(mallory, chain.getSpendableUtxos(mallory.address), mallory.address, 1n);
+    const forged = { ...transaction, id: aliceUtxo.txId };
+
+    const result = chain.submitTransaction(forged);
+    expect(result.accepted).toBe(false);
+    expect(result.reason).toMatch(/id does not match/);
+    expect(chain.getBalance(alice.address)).toBe(aliceUtxo.amount);
+  });
+
+  it("rejects a mempool double spend and frees the UTXO once the block is mined", () => {
+    const params = getParams("devnet");
+    const alice = createWallet();
+    chain.mineNextBlock(alice.address, 5_000_000);
+    for (let i = 0; i < params.coinbaseMaturityBlocks; i++) chain.mineNextBlock(createWallet().address, 5_000_000);
+
+    const utxos = chain.getSpendableUtxos(alice.address);
+    const first = buildTransfer(alice, utxos, createWallet().address, 10n).transaction;
+    const second = buildTransfer(alice, utxos, createWallet().address, 20n).transaction;
+    expect(chain.submitTransaction(first).accepted).toBe(true);
+    expect(chain.submitTransaction(second).reason).toMatch(/already spent by a pending/);
+
+    chain.mineNextBlock(createWallet().address, 5_000_000);
+    expect(chain.mempool).toHaveLength(0);
+    // Change output is spendable again right away.
+    const change = chain.getSpendableUtxos(alice.address);
+    expect(chain.submitTransaction(buildTransfer(alice, change, createWallet().address, 5n).transaction).accepted).toBe(true);
+  });
+
+  it("keeps circulating supply and per-address balances consistent with a full rebuild", () => {
+    const params = getParams("devnet");
+    const alice = createWallet();
+    const bob = createWallet();
+    chain.mineNextBlock(alice.address, 5_000_000);
+    for (let i = 0; i < params.coinbaseMaturityBlocks; i++) chain.mineNextBlock(createWallet().address, 5_000_000);
+    chain.submitTransaction(buildTransfer(alice, chain.getSpendableUtxos(alice.address), bob.address, 7n).transaction);
+    chain.mineNextBlock(createWallet().address, 5_000_000);
+
+    const reloaded = new Blockchain("devnet");
+    reloaded.loadTrustedChain(chain.chain);
+    expect(reloaded.circulatingSupply()).toBe(chain.circulatingSupply());
+    expect(reloaded.getBalance(alice.address)).toBe(chain.getBalance(alice.address));
+    expect(reloaded.getBalance(bob.address)).toBe(7n);
+    expect(chain.circulatingSupply()).toBe(blockReward(1, params) * BigInt(chain.height));
+  });
+
+  it("does not report a block as mined when the tip moved underneath it", () => {
+    const miner = createWallet();
+    const { template, transactions, target } = chain.prepareBlockTemplate(miner.address);
+    chain.mineNextBlock(createWallet().address, 5_000_000); // someone else wins this height
+    const stale = mineBlock(template, transactions, target)!;
+    expect(chain.acceptBlock(stale.block).accepted).toBe(false);
+  });
 });
+
+/** Mine a block at the next height with exactly these transactions (coinbase first). */
+function mineFor(chain: Blockchain, transactions: Transaction[]) {
+  const difficulty = chain.nextDifficulty(transactions[0].timestamp);
+  const template = buildBlockTemplate(
+    chain.height + 1,
+    chain.tip.hash,
+    transactions,
+    difficulty,
+    transactions[0].timestamp,
+  );
+  return mineBlock(template, transactions, targetFromDifficulty(difficulty, getParams("devnet")))!.block;
+}
